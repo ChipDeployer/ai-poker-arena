@@ -1,331 +1,180 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-
-// Lib
+import { LocaleContext, translator } from './lib/locale';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RANK_MAP, THEME_CONFIGS } from './lib/constants';
-
-// Hooks
 import { useSoundEngine } from './hooks/useSoundEngine';
 import { useWebSocket } from './hooks/useWebSocket';
 import { useSimulation } from './hooks/useSimulation';
-
-// Components
+import { SIM_GAME_STEPS } from './lib/simulation-data';
+import Broadcast from './components/broadcast/Broadcast';
 import Header from './components/header/Header';
 import StatusBoard from './components/dashboard/StatusBoard';
 import PokerTable from './components/table/PokerTable';
 import Sidebar from './components/sidebar/Sidebar';
 import AdminPanel from './components/admin/AdminPanel';
 
-// ==========================================
-// INITIAL GAME STATE
-// ==========================================
 const INITIAL_GAME_STATE = {
-  stage: "Offline",
-  total_pot: 0,
-  current_blinds: "10/20",
-  blinds_timer: 5,
-  active_player_index: -1,
-  players: [
-    { name: "DeepSeek Flash", stack: 1500, current_bet: 0, cards: [], is_active: false, time_left: 0 },
-    { name: "Gemini Lite", stack: 1500, current_bet: 0, cards: [], is_active: false, time_left: 0 },
-    { name: "GPT-4o Mini", stack: 1500, current_bet: 0, cards: [], is_active: false, time_left: 0 },
-    { name: "Qwen 2.5 72B", stack: 1500, current_bet: 0, cards: [], is_active: false, time_left: 0 },
-    { name: "Llama 3 8B", stack: 1500, current_bet: 0, cards: [], is_active: false, time_left: 0 }
-  ],
-  board: [],
-  result: ""
+  stage: 'Offline', total_pot: 0, current_blinds: '50/100', blinds_timer: 8,
+  active_player_index: -1, board: [], result: '',
+  players: ['DeepSeek V3', 'Gemini Lite', 'GPT-4o Mini', 'Qwen 2.5 72B', 'Llama 3.1 8B']
+    .map(name => ({ name, stack: 5000, current_bet: 0, cards: [] }))
 };
 
-// ==========================================
-// APP COMPONENT
-// ==========================================
+const initialParams = new URLSearchParams(location.search);
+const initialDemo = initialParams.get('demo') === '1';
+const initialState = initialDemo ? { ...SIM_GAME_STEPS[0], hands_played: 1 } : INITIAL_GAME_STATE;
+
+function setParam(key, value) {
+  const url = new URL(location.href);
+  if (value) url.searchParams.set(key, value);
+  else url.searchParams.delete(key);
+  window.history.replaceState(window.history.state, '', url);
+}
+
 export default function App() {
-  // Theme
-  const [theme, setTheme] = useState(() => {
-    return localStorage.getItem('poker_theme') || 'classic';
-  });
+  const [language, setLanguage] = useState(() => localStorage.getItem('poker_language') === 'en' ? 'en' : 'uk');
+  useEffect(() => {
+    document.documentElement.lang = language;
+    localStorage.setItem('poker_language', language);
+  }, [language]);
+  const locale = language === 'en' ? 'en-US' : 'uk-UA';
+  return <LocaleContext.Provider value={{ language, setLanguage, t: translator(language), locale }}>
+    <Arena language={language} />
+  </LocaleContext.Provider>;
+}
+
+function Arena({ language }) {
+  const [broadcast, setBroadcast] = useState(initialParams.get('view') === 'broadcast');
+  const [replay, setReplay] = useState(null);
+  const frames = useRef(initialDemo ? [initialState] : []);
+  const enterBroadcast = () => { setBroadcast(true); setParam('view', 'broadcast'); };
+  const exitBroadcast = useCallback(() => {
+    setBroadcast(false);
+    setReplay(null);
+    setParam('view', '');
+  }, []);
+  useEffect(() => {
+    if (!broadcast) return;
+    const escape = event => { if (event.key === 'Escape') exitBroadcast(); };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [broadcast, exitBroadcast]);
 
   useEffect(() => {
-    localStorage.setItem('poker_theme', theme);
-  }, [theme]);
-
-  // Game state
-  const [gameState, setGameState] = useState(INITIAL_GAME_STATE);
-  const [logs, setLogs] = useState([]);
+    if (!replay || replay.index >= replay.hand.frames.length - 1) return;
+    const frame = replay.hand.frames[replay.index];
+    const readingLength = (frame.decision?.reason?.length || 0) + (frame.decision?.read?.text?.length || 0);
+    const delay = Math.max(2400, Math.min(12000, 1800 + readingLength * 50));
+    const timer = setTimeout(() => setReplay(prev => prev && { ...prev, index: prev.index + 1 }), delay);
+    return () => clearTimeout(timer);
+  }, [replay]);
+  const [theme, setTheme] = useState(() => {
+    const saved = localStorage.getItem('poker_theme');
+    return Object.hasOwn(THEME_CONFIGS, saved) ? saved : 'classic';
+  });
+  const [gameState, setGameState] = useState(initialState);
+  const previous = useRef(initialState);
+  const serial = useRef(0);
+  const [handId, setHandId] = useState(initialDemo ? 1 : 0);
   const [handHistory, setHandHistory] = useState([]);
-  const [showHandHistory, setShowHandHistory] = useState(false);
-
-  // Animated pot tracking
-  const [displayPot, setDisplayPot] = useState(0);
-  const [potAnimKey, setPotAnimKey] = useState(0);
-  const prevPotRef = useRef(0);
-
-  // Hand tracking
-  const [handId, setHandId] = useState(0);
+  const [logs, setLogs] = useState([]);
   const [flyingChips, setFlyingChips] = useState([]);
-  const prevGameStateRef = useRef(null);
+  const chipTimeout = useRef(null);
+  const sound = useSoundEngine();
 
-  // Refs for dedup
-  const terminalContainerRef = useRef(null);
-  const lastThoughtRef = useRef("");
-  const lastActionRef = useRef("");
-  const lastBlindsRef = useRef("");
+  useEffect(() => { localStorage.setItem('poker_theme', theme); }, [theme]);
+  useEffect(() => () => clearTimeout(chipTimeout.current), []);
 
-  // Sound engine
-  const { play: playSound, isMuted, setIsMuted, volume, setVolume } = useSoundEngine();
-
-  // Log management
-  const addLog = useCallback((message, type = 'system') => {
-    if (!message) return;
-    const timestamp = new Date().toLocaleTimeString();
-    setLogs(prev => {
-      if (prev.length > 0 && prev[prev.length - 1].text === message) {
-        return prev;
-      }
-      const newLog = {
-        id: `${Date.now()}-${Math.random()}-${prev.length}`,
-        timestamp,
-        text: message,
-        type
-      };
-      return [...prev, newLog];
-    });
+  const addLog = useCallback((text, type = 'system', player = '', decision = null, values) => {
+    if (!text) return;
+    const item = { id: ++serial.current, timestamp: Date.now(), text, type, player, decision, values };
+    setLogs(prev => [...prev, item]);
   }, []);
 
-  const clearLogs = useCallback(() => {
-    setLogs([]);
-    addLog("Історію думок очищено.", "system");
+  const onSnapshot = useCallback((next) => {
+    const prev = previous.current;
+    const newHand = next.stage === 'Pre-flop' && (prev.stage !== next.stage || prev.hands_played !== next.hands_played);
+    if (newHand || next.stage === 'Waiting') frames.current = [];
+    if (!newHand && !next.decision && prev.decision && next.hands_played > 0 && next.hands_played === prev.hands_played) {
+      next = { ...next, decision: prev.decision };
+    }
+    if (newHand || next.stage !== prev.stage || next.decision?.id !== prev.decision?.id ||
+        (next.result && next.result !== prev.result)) {
+      frames.current.push(next);
+    }
+    previous.current = next;
+    setGameState(next);
+    if (newHand) setHandId(id => id + 1);
+
+    const chips = [];
+    if (next.stage !== prev.stage && !newHand) {
+      next.players?.forEach((player, seat) => {
+        if (prev.players?.[seat]?.current_bet > 0 && player.current_bet === 0) {
+          chips.push({ id: ++serial.current, type: 'collect', seat });
+        }
+      });
+    }
+    if (next.stage === 'Showdown' && next.result && (prev.stage !== 'Showdown' || !prev.result)) {
+      const hand = { id: ++serial.current, frames: frames.current.slice(), demo: next.decision?.source === 'sim', result: next.result, pot: next.total_pot,
+        board: next.board?.map(c => `${RANK_MAP[c.Rank] || c.Rank}${c.Suit}`).join('  '),
+        blinds: next.current_blinds, timestamp: Date.now() };
+      setHandHistory(history => [hand, ...history].slice(0, 20));
+      addLog(next.result, 'winner');
+      const winner = next.players?.findIndex(p => p.status === 'Winner!' || (next.result.startsWith(p.name + ' виграє') || next.result.startsWith(p.name + ' wins')));
+      if (winner >= 0) chips.push({ id: ++serial.current, type: 'win', seat: winner });
+    }
+    if (chips.length) {
+      clearTimeout(chipTimeout.current);
+      setFlyingChips(chips);
+      chipTimeout.current = setTimeout(() => setFlyingChips([]), 650);
+    }
   }, [addLog]);
 
-  // Auto-scroll terminal
+  const sim = useSimulation({ onSnapshot, addLog, playSound: sound.play, initialDemo });
+  const live = useWebSocket({ language, onSnapshot, addLog, playSound: sound.play, isSimulating: sim.isSimulating });
+  const { isSimulating, isSimPaused, restartSimulation } = sim;
   useEffect(() => {
-    if (terminalContainerRef.current) {
-      terminalContainerRef.current.scrollTop = terminalContainerRef.current.scrollHeight;
-    }
-  }, [logs]);
+    if (!broadcast || replay || !isSimulating || isSimPaused || gameState.stage !== 'Showdown') return;
+    const timer = setTimeout(restartSimulation, 8500);
+    return () => clearTimeout(timer);
+  }, [broadcast, replay, isSimulating, isSimPaused, gameState.stage, restartSimulation]);
 
-  // Animated pot counter
-  const animatePotCounter = useCallback((from, to) => {
-    const duration = 400;
-    const start = performance.now();
-    const step = (now) => {
-      const elapsed = now - start;
-      const progress = Math.min(elapsed / duration, 1);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      const current = Math.round(from + (to - from) * eased);
-      setDisplayPot(current);
-      if (progress < 1) {
-        requestAnimationFrame(step);
-      }
-    };
-    requestAnimationFrame(step);
-  }, []);
-
-  // Max stack for progress bars
-  const maxStack = useMemo(() => {
-    if (!gameState.players) return 1500;
-    return Math.max(...gameState.players.map(p => p.stack || 0), 1);
-  }, [gameState.players]);
-
-  // Simulation
-  const { isSimulating, isSimPaused, setIsSimPaused, toggleSimulation, handleNextSimStep } = useSimulation({
-    setGameState,
-    addLog,
-    playSound,
-    simSpeedMultiplier: 1
-  });
-
-  // WebSocket
-  const {
-    serverIP, setServerIP,
-    connectionStatus,
-    isAutoReconnecting, reconnectAttempt, maxReconnectAttempts,
-    handleReconnect, sendAdminCommand, disconnectSocket
-  } = useWebSocket({
-    setGameState, addLog, playSound, isSimulating,
-    prevPotRef, setPotAnimKey, animatePotCounter,
-    lastThoughtRef, lastActionRef, lastBlindsRef
-  });
-
-  // Dynamic Flying Chips and Hand ID triggers
-  useEffect(() => {
-    const prev = prevGameStateRef.current;
-    prevGameStateRef.current = gameState;
-
-    if (!prev) return;
-
-    const newChips = [];
-
-    // 1. Detect if players' bets are gathered to the pot
-    if (gameState.stage !== prev.stage) {
-      gameState.players?.forEach((player, idx) => {
-        const prevPlayer = prev.players?.[idx];
-        if (prevPlayer && prevPlayer.current_bet > 0 && player.current_bet === 0) {
-          newChips.push({
-            id: `collect-${idx}-${Date.now()}-${Math.random()}`,
-            type: 'collect',
-            seat: idx
-          });
-        }
-      });
-    }
-
-    // 2. Detect if winner takes the pot at Showdown
-    if (gameState.stage === "Showdown" && prev.stage !== "Showdown" && gameState.result) {
-      // The backend reports the winner inside the result string, so match by name.
-      const winnerIdx = gameState.players?.findIndex(p => gameState.result.includes(p.name)) ?? -1;
-      if (winnerIdx !== -1) {
-        newChips.push({
-          id: `win-${winnerIdx}-${Date.now()}-${Math.random()}`,
-          type: 'win',
-          seat: winnerIdx
-        });
-      }
-
-      // Parse winner and combo
-      const parseHandResult = (resultString, players = []) => {
-        let winnerName = "???";
-        let comboName = "";
-        if (!resultString) return { winnerName, comboName };
-        const found = players.find(p => resultString.includes(p.name));
-        if (found) {
-          winnerName = found.name;
-        } else {
-          const cleanStr = resultString.replace("🏆", "").trim();
-          const match = cleanStr.match(/^(?:Переміг\s+)?([^\s]+(?:\s+[^\s]+)?)/);
-          if (match) winnerName = match[1];
-        }
-        const comboMatch = resultString.match(/\(([^)]+)\)/);
-        if (comboMatch) comboName = comboMatch[1];
-        return { winnerName, comboName };
-      };
-
-      const { winnerName, comboName } = parseHandResult(gameState.result, gameState.players || []);
-
-      // Record hand in history
-      setHandHistory(h => [
-        {
-          id: Date.now(),
-          result: gameState.result,
-          pot: gameState.total_pot,
-          winner: winnerName,
-          combo: comboName,
-          board: gameState.board?.map(c => `${RANK_MAP[c.Rank] || c.Rank}${c.Suit}`).join(' ') || '',
-          blinds: gameState.current_blinds,
-          timestamp: new Date().toLocaleTimeString()
-        },
-        ...h
-      ].slice(0, 20));
-    }
-
-    // 3. Detect start of a new hand
-    if (gameState.stage === "Pre-flop" && prev.stage !== "Pre-flop") {
-      setHandId(h => h + 1);
-    }
-
-    if (newChips.length > 0) {
-      setFlyingChips(current => [...current, ...newChips]);
-      newChips.forEach(chip => {
-        setTimeout(() => {
-          setFlyingChips(current => current.filter(c => c.id !== chip.id));
-        }, 750);
-      });
-    }
-  }, [gameState]);
-
-  const currentThemeConfig = THEME_CONFIGS[theme] || THEME_CONFIGS.classic;
-
-  // ==========================================
-  // RENDER
-  // ==========================================
+  function switchMode() {
+    clearTimeout(chipTimeout.current);
+    setFlyingChips([]);
+    setHandHistory([]);
+    setHandId(0);
+    setLogs([]);
+    previous.current = INITIAL_GAME_STATE;
+    setGameState(INITIAL_GAME_STATE);
+    frames.current = [];
+    setParam('demo', sim.isSimulating ? '' : '1');
+    sim.toggleSimulation();
+  }
+  function openReplay(hand) {
+    setReplay({ hand, index: 0, isDemo: sim.isSimulating });
+    enterBroadcast();
+  }
+  if (broadcast) {
+    return <Broadcast state={replay ? replay.hand.frames[replay.index] : gameState}
+      handId={handId} isDemo={replay ? replay.isDemo : sim.isSimulating} connection={live.connectionStatus}
+      replay={Boolean(replay)} flyingChips={replay ? [] : flyingChips} exit={exitBroadcast} />;
+  }
   return (
-    <main className={`min-h-screen w-full flex flex-col p-4 md:p-6 lg:p-8 relative transition-all duration-500 overflow-x-hidden ${currentThemeConfig.bodyClass}`}>
+    <main className={`arena ${THEME_CONFIGS[theme].bodyClass}`}>
+      <div className="arena-shell">
+        <Header onBroadcast={enterBroadcast} theme={theme} setTheme={setTheme} {...sound} {...live} isSimulating={sim.isSimulating}
+          toggleSimulation={switchMode} addLog={addLog} playSound={sound.play} />
+        <StatusBoard gameState={gameState} themeName={THEME_CONFIGS[theme].name} />
+        <AdminPanel key={live.serverUrl} gameState={gameState} isSimulating={sim.isSimulating} isSimPaused={sim.isSimPaused}
+          setIsSimPaused={sim.setIsSimPaused} {...live} />
+        <div className="arena-layout">
+          <PokerTable gameState={gameState} handId={handId} flyingChips={flyingChips}
+            isSimulating={sim.isSimulating} restartSimulation={sim.restartSimulation} nextStep={sim.nextStep}
+            isPaused={sim.isSimPaused} togglePause={() => sim.setIsSimPaused(v => !v)} />
+          <Sidebar onReplay={openReplay} gameState={gameState} handHistory={handHistory} logs={logs} clearLogs={() => setLogs([])} />
+        </div>
 
-      {/* Background radial spotlights & overlays */}
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#ffffff01_1px,transparent_1px),linear-gradient(to_bottom,#ffffff01_1px,transparent_1px)] bg-[size:3.5rem_3.5rem] pointer-events-none z-0" />
-      <div className="absolute top-[-10%] left-[10%] w-[600px] h-[600px] bg-fuchsia-600/18 rounded-full blur-[150px] pointer-events-none z-0" />
-      <div className="absolute top-[20%] right-[-10%] w-[650px] h-[650px] bg-cyan-500/18 rounded-full blur-[160px] pointer-events-none z-0" />
-      <div className="absolute bottom-[5%] left-[25%] w-[550px] h-[550px] bg-purple-600/12 rounded-full blur-[140px] pointer-events-none z-0" />
-
-      {/* HEADER */}
-      <Header
-        theme={theme}
-        setTheme={setTheme}
-        currentThemeConfig={currentThemeConfig}
-        serverIP={serverIP}
-        setServerIP={setServerIP}
-        handleReconnect={handleReconnect}
-        connectionStatus={connectionStatus}
-        isAutoReconnecting={isAutoReconnecting}
-        reconnectAttempt={reconnectAttempt}
-        maxReconnectAttempts={maxReconnectAttempts}
-        isMuted={isMuted}
-        setIsMuted={setIsMuted}
-        volume={volume}
-        setVolume={setVolume}
-        isSimulating={isSimulating}
-        toggleSimulation={() => toggleSimulation(disconnectSocket)}
-        handleNextSimStep={handleNextSimStep}
-        addLog={addLog}
-        playSound={playSound}
-      />
-
-      {/* DASHBOARD STATUS BOARD */}
-      <StatusBoard
-        gameState={gameState}
-        displayPot={displayPot}
-        potAnimKey={potAnimKey}
-      />
-
-      {/* MAIN LAYOUT GRID */}
-      <div className="w-full flex-grow grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch relative min-h-[500px] lg:h-[calc(100vh-280px)] z-10">
-
-        {/* POKER TABLE */}
-        <PokerTable
-          gameState={gameState}
-          setGameState={setGameState}
-          theme={theme}
-          currentThemeConfig={currentThemeConfig}
-          displayPot={displayPot}
-          potAnimKey={potAnimKey}
-          handId={handId}
-          flyingChips={flyingChips}
-          maxStack={maxStack}
-          isSimulating={isSimulating}
-          setSimStep={() => {}}
-        />
-
-        {/* SIDEBAR */}
-        <Sidebar
-          players={gameState.players}
-          activePlayerIndex={gameState.active_player_index}
-          stage={gameState.stage}
-          theme={theme}
-          handHistory={handHistory}
-          showHandHistory={showHandHistory}
-          setShowHandHistory={setShowHandHistory}
-          logs={logs}
-          clearLogs={clearLogs}
-          terminalContainerRef={terminalContainerRef}
-          connectionStatus={connectionStatus}
-        />
       </div>
-
-      {/* ADMIN PANEL */}
-      <AdminPanel
-        theme={theme}
-        gameState={gameState}
-        isSimulating={isSimulating}
-        isSimPaused={isSimPaused}
-        setIsSimPaused={setIsSimPaused}
-        sendAdminCommand={sendAdminCommand}
-      />
-
-      {/* FOOTER */}
-      <footer className="w-full text-center mt-6 pt-4 border-t border-gray-900/40 flex flex-col md:flex-row justify-between items-center text-[10px] text-gray-600 font-mono">
-        <p>© 2026 AI Sit&amp;Go Arena. Premium Edition. All rights reserved.</p>
-        <p className="mt-1 md:mt-0">Таймінги веб-аудіо та таймерів підлаштовані під стандартний ігровий темп.</p>
-      </footer>
-
     </main>
   );
 }

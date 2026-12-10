@@ -41,27 +41,6 @@ func recordHand(tournamentID int64, handNumber int, blinds string) int64 {
 	return id
 }
 
-func updateHandResult(handID int64, board string, pot int, winner string) {
-	if db == nil || handID == 0 {
-		return
-	}
-	_, err := db.Exec(`UPDATE hands SET board = ?, pot = ?, winner = ? WHERE id = ?;`, board, pot, winner, handID)
-	if err != nil {
-		fmt.Println("DB error updateHandResult:", err)
-	}
-}
-
-func recordAction(handID int64, playerName string, modelID string, stage string, holeCards string, action string, amount int, thoughts string) {
-	if db == nil || handID == 0 {
-		return
-	}
-	_, err := db.Exec(`INSERT INTO actions (hand_id, player_name, model_id, stage, hole_cards, action, amount, thoughts) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
-		handID, playerName, modelID, stage, holeCards, action, amount, thoughts)
-	if err != nil {
-		fmt.Println("DB error recordAction:", err)
-	}
-}
-
 func updateModelGamesStats(players []Player, champion string) {
 	if db == nil {
 		return

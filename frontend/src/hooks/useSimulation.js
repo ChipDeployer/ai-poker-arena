@@ -1,114 +1,63 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
-import { SIM_GAME_STEPS, BOT_THOUGHTS } from '../lib/simulation-data';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { SIM_DECISIONS, SIM_GAME_STEPS } from '../lib/simulation-data';
+import { STAGE_NAMES } from '../lib/constants';
 
-export function useSimulation({ setGameState, addLog, playSound, simSpeedMultiplier = 1 }) {
-  const [isSimulating, setIsSimulating] = useState(false);
+export function useSimulation({ onSnapshot, addLog, playSound, initialDemo = false }) {
+  const [isSimulating, setIsSimulating] = useState(initialDemo);
   const [isSimPaused, setIsSimPaused] = useState(false);
-  const simStepRef = useRef(0);
+  const step = useRef(0);
+  const hand = useRef(initialDemo ? 1 : 0);
+  const first = SIM_GAME_STEPS[0];
+  const snapshot = useRef(first);
+  const timeLeft = useRef(first.players[first.active_player_index].time_left);
 
-  const advanceSimulationStep = useCallback(() => {
-    const prevStep = simStepRef.current;
-    const nextStep = (prevStep + 1) % SIM_GAME_STEPS.length;
-    simStepRef.current = nextStep;
-    const mockState = SIM_GAME_STEPS[nextStep];
-
-    setGameState(mockState);
-
-    if (mockState.stage === 'Showdown') {
-      playSound('winner');
-    } else {
-      playSound('card');
+  const showStep = useCallback((index) => {
+    const previous = SIM_GAME_STEPS[step.current];
+    const state = SIM_GAME_STEPS[index];
+    step.current = index;
+    const actor = state.players[state.active_player_index];
+    timeLeft.current = actor?.time_left ?? 0;
+    if (index === 0) hand.current++;
+    let decision = null;
+    if (!index || state.stage !== previous.stage) addLog(STAGE_NAMES[state.stage], 'stage');
+    if (index) {
+      const player = previous.players[previous.active_player_index].name;
+      const [action, reason, read] = SIM_DECISIONS[index - 1];
+      decision = { id: `demo-${hand.current}-${index}`, player, action, reason, read, source: 'sim',
+        street: previous.stage, pot_before: previous.total_pot };
+      addLog(action, 'decision', player, decision);
     }
+    snapshot.current = { ...state, hands_played: hand.current, decision };
+    onSnapshot(snapshot.current);
+    playSound(state.stage === 'Showdown' ? 'winner' : 'card');
+  }, [onSnapshot, addLog, playSound]);
 
-    if (mockState.stage !== SIM_GAME_STEPS[prevStep]?.stage) {
-      addLog(`=== ЕТАП: ${mockState.stage.toUpperCase()} ===`, 'stage');
-    }
+  const restartSimulation = useCallback(() => {
+    setIsSimPaused(false);
+    showStep(0);
+  }, [showStep]);
 
-    const activeIdx = mockState.active_player_index;
-    if (activeIdx !== -1 && mockState.players[activeIdx]) {
-      const activePlayerName = mockState.players[activeIdx].name;
-      const playerThoughts = BOT_THOUGHTS[`p${activeIdx}`] || [];
-      const thought = playerThoughts[Math.floor(Math.random() * playerThoughts.length)];
+  const nextStep = useCallback(() => {
+    if (isSimulating) showStep((step.current + 1) % SIM_GAME_STEPS.length);
+  }, [isSimulating, showStep]);
 
-      setTimeout(() => {
-        addLog(`🤖 ${activePlayerName}: ${thought.split(': ')[1]}`, `p${activeIdx}`);
-
-        setTimeout(() => {
-          const act = mockState.players[activeIdx].status || "CALL";
-          addLog(`➔ ${activePlayerName} робить: ${act}`, 'success');
-          playSound('chip');
-        }, 1200 / simSpeedMultiplier);
-
-      }, 400 / simSpeedMultiplier);
-    }
-
-    if (mockState.stage === 'Showdown' && mockState.result) {
-      addLog(mockState.result, 'winner');
-    }
-  }, [setGameState, addLog, playSound, simSpeedMultiplier]);
-
-  // Timer tick for active player countdown
   useEffect(() => {
-    if (isSimulating && isSimPaused) return;
-
-    const tickInterval = 1000 / simSpeedMultiplier;
-
+    if (!isSimulating || isSimPaused) return;
     const timer = setInterval(() => {
-      setGameState(prev => {
-        if (prev.stage === "Offline" || prev.stage === "Idle") return prev;
-
-        const activeIdx = prev.active_player_index;
-        if (activeIdx !== -1 && prev.players && prev.players[activeIdx]) {
-          const updatedPlayers = prev.players.map((p, idx) => {
-            if (idx === activeIdx) {
-              const newTimeLeft = Math.max(0, p.time_left - 1);
-              return { ...p, time_left: newTimeLeft };
-            }
-            return p;
-          });
-
-          const activePlayer = updatedPlayers[activeIdx];
-          if (activePlayer.time_left === 0 && isSimulating) {
-            setTimeout(() => advanceSimulationStep(), 20);
-          }
-
-          return {
-            ...prev,
-            players: updatedPlayers
-          };
-        }
-
-        return prev;
-      });
-    }, tickInterval);
-
+      const state = snapshot.current;
+      const idx = state.active_player_index;
+      if (idx < 0) return;
+      timeLeft.current = Math.max(0, timeLeft.current - 1);
+      if (timeLeft.current === 0) nextStep();
+      else onSnapshot({ ...state, hands_played: hand.current, players: state.players.map((p,i) => i === idx ? { ...p, time_left: timeLeft.current } : p) });
+    }, 1000);
     return () => clearInterval(timer);
-  }, [isSimulating, isSimPaused, simSpeedMultiplier, setGameState, advanceSimulationStep]);
+  }, [isSimulating, isSimPaused, nextStep, onSnapshot]);
 
-  const toggleSimulation = useCallback((disconnectSocket) => {
-    if (isSimulating) {
-      setIsSimulating(false);
-      addLog("Симуляцію зупинено.", "system");
-    } else {
-      if (disconnectSocket) disconnectSocket();
-      setIsSimulating(true);
-      setIsSimPaused(false);
-      simStepRef.current = 0;
-      setGameState(SIM_GAME_STEPS[0]);
+  function toggleSimulation() {
+    setIsSimulating(!isSimulating);
+    if (!isSimulating) restartSimulation();
+  }
 
-      addLog("=== ЗАПУСК ЛОКАЛЬНОЇ СИМУЛЯЦІЇ ===", "stage");
-      addLog("GPT-4o Mini думає...", "p2");
-      playSound('stage');
-    }
-  }, [isSimulating, setGameState, addLog, playSound]);
-
-  const handleNextSimStep = useCallback(() => {
-    if (!isSimulating) return;
-    advanceSimulationStep();
-  }, [isSimulating, advanceSimulationStep]);
-
-  return {
-    isSimulating, isSimPaused, setIsSimPaused,
-    toggleSimulation, handleNextSimStep
-  };
+  return { isSimulating, isSimPaused, setIsSimPaused, nextStep, restartSimulation, toggleSimulation };
 }

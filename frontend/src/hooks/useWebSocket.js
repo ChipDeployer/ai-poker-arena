@@ -1,257 +1,126 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-const getDefaultServerIp = () => {
-  if (typeof window === 'undefined') return "192.168.0.100";
-  const host = window.location.hostname;
-  if (host.startsWith('poker.')) {
-    return host.replace('poker.', 'poker-api.');
-  }
-  return host;
-};
+import { decisionFromSnapshot } from '../lib/decision';
 
-const DEFAULT_SERVER_IP = getDefaultServerIp();
+function buildWsUrl(value) {
+  const addr = value.trim();
+  if (/^wss?:\/\//i.test(addr)) return addr;
+  const local = addr === 'localhost' || /^[\d.]+$/.test(addr);
+  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${addr}${local ? ':8080' : ''}/ws`;
+}
 
-const buildWsUrl = (ip) => {
-  const cleanIP = ip.trim();
-  if (!cleanIP) return '';
-  if (cleanIP.startsWith('ws://') || cleanIP.startsWith('wss://')) {
-    return cleanIP;
-  }
-  const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-  const protocol = isHttps ? 'wss' : 'ws';
-  
-  // Check if it's a local IP address or localhost
-  const isIpOrLocalhost = 
-    cleanIP === 'localhost' || 
-    cleanIP === '127.0.0.1' || 
-    /^[0-9.]+$/.test(cleanIP) || 
-    cleanIP.startsWith('192.168.') || 
-    cleanIP.startsWith('10.') || 
-    cleanIP.startsWith('172.');
-    
-  if (isIpOrLocalhost) {
-    return `${protocol}://${cleanIP}:8080/ws`;
-  } else {
-    // For domains like poker.aethel.beauty, route /ws on standard port
-    if (cleanIP.includes(':')) {
-      return `${protocol}://${cleanIP}/ws`;
-    }
-    return `${protocol}://${cleanIP}/ws`;
-  }
-};
+const maxReconnectAttempts = 3;
 
-export function useWebSocket({ setGameState, addLog, playSound, isSimulating, prevPotRef, setPotAnimKey, animatePotCounter, lastThoughtRef, lastActionRef, lastBlindsRef }) {
-  const [serverIP, setServerIP] = useState(() => {
-    const saved = localStorage.getItem('poker_server_ip');
-    if (saved && saved.startsWith('poker.') && !saved.startsWith('poker-api.')) {
-      const apiHost = saved.replace('poker.', 'poker-api.');
-      localStorage.setItem('poker_server_ip', apiHost);
-      return apiHost;
-    }
-    return saved || DEFAULT_SERVER_IP;
-  });
-  const [connectionStatus, setConnectionStatus] = useState("DISCONNECTED");
-  const [wsUrl, setWsUrl] = useState(() => buildWsUrl(serverIP));
-
+export function useWebSocket({ language, onSnapshot, addLog, playSound, isSimulating }) {
+  const [serverIP, setServerIP] = useState(() => localStorage.getItem('poker_server_ip') || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  const [endpoint, setEndpoint] = useState(() => ({ url: buildWsUrl(serverIP) }));
+  const [providers, setProviders] = useState([]);
+  const [connectionStatus, setConnectionStatus] = useState('DISCONNECTED');
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
-  const [isAutoReconnecting, setIsAutoReconnecting] = useState(false);
-  const reconnectTimerRef = useRef(null);
   const socketRef = useRef(null);
-  const maxReconnectAttempts = 3;
-  const connectWebSocketRef = useRef(null);
-  const isSimulatingRef = useRef(isSimulating);
 
   useEffect(() => {
-    isSimulatingRef.current = isSimulating;
-  }, [isSimulating]);
-
-  const connectWebSocket = useCallback((targetUrl) => {
-    if (socketRef.current) {
-      socketRef.current.close();
-    }
-
-    addLog(`Підключення до WebSocket: ${targetUrl}...`, 'system');
-    setConnectionStatus("CONNECTING");
-
-    try {
-      const socket = new WebSocket(targetUrl);
+    if (isSimulating) return;
+    let timer;
+    let attempts = 0;
+    let stopped = false;
+    let last = {};
+    function connect() {
+      setReconnectAttempt(attempts);
+      setConnectionStatus('CONNECTING');
+      setProviders([]);
+      let socket;
+      try { socket = new WebSocket(endpoint.url); }
+      catch (error) {
+        setConnectionStatus('DISCONNECTED');
+        addLog("Помилка підключення: {value}", 'error', "", null, {value: error.message});
+        return;
+      }
       socketRef.current = socket;
-
       socket.onopen = () => {
-        setConnectionStatus("CONNECTED");
+        attempts = 0;
         setReconnectAttempt(0);
-        setIsAutoReconnecting(false);
-        if (reconnectTimerRef.current) {
-          clearTimeout(reconnectTimerRef.current);
-          reconnectTimerRef.current = null;
-        }
-        addLog("Успішно підключено до ігрового сервера!", "success");
+        setConnectionStatus('CONNECTED');
+        addLog('З’єднання з ігровим сервером встановлено.');
         playSound('stage');
       };
-
-      socket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-
-          setGameState(prev => {
-            const prevBoardLength = prev.board?.length || 0;
-            const newBoardLength = data.board?.length || 0;
-            if (newBoardLength > prevBoardLength) {
-              playSound('card');
-            }
-
-            const prevTotalPot = prev.total_pot || 0;
-            const newTotalPot = data.total_pot || 0;
-            if (newTotalPot > prevTotalPot) {
-              playSound('chip');
-            }
-
-            if (newTotalPot !== prevPotRef.current) {
-              prevPotRef.current = newTotalPot;
-              setPotAnimKey(k => k + 1);
-              animatePotCounter(prevTotalPot, newTotalPot);
-            }
-
-            if (data.stage && data.stage !== prev.stage) {
-              playSound('stage');
-            }
-
-            if (data.stage === "Showdown" && prev.stage !== "Showdown") {
-              playSound('winner');
-            }
-
-            if (data.active_player_index !== -1 && data.players && data.players[data.active_player_index]) {
-              const prevPlayerTime = prev.players?.[data.active_player_index]?.time_left;
-              const newPlayerTime = data.players[data.active_player_index].time_left;
-              if (newPlayerTime <= 3 && newPlayerTime > 0 && newPlayerTime !== prevPlayerTime) {
-                playSound('warning');
-              }
-            }
-
-            return prev;
-          });
-
-          if (data.last_thought && data.last_thought !== lastThoughtRef.current) {
-            lastThoughtRef.current = data.last_thought;
-            addLog(data.last_thought, `p${data.active_player_index}`);
-          }
-
-          if (data.last_action && data.last_action !== lastActionRef.current) {
-            lastActionRef.current = data.last_action;
-            addLog(data.last_action, 'success');
-          }
-
-          if (data.current_blinds && data.current_blinds !== lastBlindsRef.current) {
-            if (lastBlindsRef.current !== "") {
-              addLog(`📈 Рівень блайндів підвищено до: ${data.current_blinds}!`, 'stage');
-              playSound('stage');
-            }
-            lastBlindsRef.current = data.current_blinds;
-          }
-
-          setGameState(data);
-        } catch (err) {
-          console.error("Error parsing WebSocket JSON:", err);
+      socket.onmessage = event => {
+        let data;
+        try { data = JSON.parse(event.data); }
+        catch { return; }
+        if (!data || typeof data.stage !== 'string') return;
+        if (data.providers) setProviders(data.providers);
+        if (data.setup_error) addLog(data.setup_error, 'error');
+        const player = data.players?.[data.active_player_index];
+        const decision = decisionFromSnapshot(data, last);
+        if (decision) addLog(decision.action, 'decision', decision.player, decision);
+        if (data.last_action?.startsWith('===') && data.last_action !== last.last_action) addLog(data.last_action, 'stage');
+        if (last.current_blinds && data.current_blinds && last.current_blinds !== data.current_blinds) {
+          addLog("Блайнди зросли до {value}", 'stage', "", null, {value: data.current_blinds});
+          playSound('stage');
         }
+        if (data.stage === 'Showdown' && last.stage !== data.stage) playSound('winner');
+        else if ((data.board?.length || 0) > (last.board?.length || 0)) playSound('card');
+        else if (data.stage !== last.stage) playSound('stage');
+        else if (data.total_pot > last.total_pot) playSound('chip');
+        if (player?.time_left > 0 && player.time_left <= 3 && player.time_left !== last.players?.[data.active_player_index]?.time_left) playSound('warning');
+        if (decision && !data.decision) {
+          data.decision = { ...decision, street: data.stage, id: `legacy-${data.hands_played}-${data.stage}-${data.last_action}` };
+        }
+        last = data;
+        onSnapshot(data);
       };
-
-      socket.onerror = () => {
-        setConnectionStatus("DISCONNECTED");
-        addLog("Помилка WebSocket-з'єднання.", "error");
-      };
-
+      socket.onerror = () => addLog('Помилка з’єднання з ігровим сервером.', 'error');
       socket.onclose = () => {
-        setConnectionStatus("DISCONNECTED");
-        addLog("WebSocket-з'єднання було закрите.", "error");
-        if (!isSimulatingRef.current) {
-          setReconnectAttempt(prev => {
-            const nextAttempt = prev + 1;
-            if (nextAttempt <= maxReconnectAttempts) {
-              const delay = Math.min(1000 * Math.pow(1.5, nextAttempt - 1), 15000);
-              setIsAutoReconnecting(true);
-              addLog(`🔄 Авто-реконнект через ${(delay / 1000).toFixed(1)}с... (спроба ${nextAttempt}/${maxReconnectAttempts})`, 'system');
-              reconnectTimerRef.current = setTimeout(() => {
-                connectWebSocketRef.current(targetUrl);
-              }, delay);
-            } else {
-              setIsAutoReconnecting(false);
-              addLog('❌ Авто-реконнект вичерпано. Підключіться вручну.', 'error');
-            }
-            return nextAttempt;
-          });
+        if (stopped) return;
+        setConnectionStatus('DISCONNECTED');
+        if (attempts < maxReconnectAttempts) {
+          attempts++;
+          setReconnectAttempt(attempts);
+          timer = setTimeout(connect, 1000 * 1.5 ** (attempts - 1));
+        } else {
+          setReconnectAttempt(0);
+          addLog('З’єднання закрите. Повторне підключення доступне в налаштуваннях.', 'error');
         }
       };
-    } catch (e) {
-      setConnectionStatus("DISCONNECTED");
-      addLog(`Не вдалося ініціювати WebSocket: ${e.message}`, "error");
     }
-  }, [addLog, playSound, setGameState, prevPotRef, setPotAnimKey, animatePotCounter, lastThoughtRef, lastActionRef, lastBlindsRef]);
-
-  useEffect(() => {
-    connectWebSocketRef.current = connectWebSocket;
-  }, [connectWebSocket]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      if (connectWebSocketRef.current) {
-        connectWebSocketRef.current(wsUrl);
-      }
-    }, 0);
+    timer = setTimeout(connect, 0);
     return () => {
+      stopped = true;
       clearTimeout(timer);
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-      }
-      if (socketRef.current) {
-        socketRef.current.onclose = null;
-        socketRef.current.close();
+      const socket = socketRef.current;
+      if (socket) {
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        socket.close();
+        socketRef.current = null;
       }
     };
-  }, [wsUrl]);
+  }, [endpoint, isSimulating, addLog, onSnapshot, playSound]);
 
-  const handleReconnect = useCallback((e) => {
-    e.preventDefault();
-    const cleanIP = serverIP.trim();
-    if (!cleanIP) return;
-
-    setReconnectAttempt(0);
-    setIsAutoReconnecting(false);
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!isSimulating && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ action: 'set_language', language }));
     }
+  }, [language, connectionStatus, isSimulating]);
 
-    localStorage.setItem('poker_server_ip', cleanIP);
-    const newUrl = buildWsUrl(cleanIP);
-    setWsUrl(newUrl);
-    connectWebSocketRef.current(newUrl);
-  }, [serverIP]);
+  function handleReconnect(event) {
+    event.preventDefault();
+    if (!serverIP.trim() || isSimulating) return;
+    localStorage.setItem('poker_server_ip', serverIP.trim());
+    setEndpoint({ url: buildWsUrl(serverIP) });
+  }
 
-  const sendAdminCommand = useCallback((action, value = null) => {
-    const payload = { action };
-    if (value !== null) {
-      payload.value = value;
+  function sendAdminCommand(action, value = null) {
+    const socket = socketRef.current;
+    if (socket?.readyState !== WebSocket.OPEN) {
+      addLog('Для керування турніром потрібне підключення до сервера.', 'error');
+      return;
     }
-
-    if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      socketRef.current.send(JSON.stringify(payload));
-      addLog(`[АДМІН] Надіслано команду: ${action}${value !== null ? ' x' + value : ''}`, 'success');
-    } else {
-      addLog(`[АДМІН] Помилка: WebSocket відключено. Не вдалося надіслати: ${action}`, 'error');
-    }
-  }, [addLog]);
-
-  const disconnectSocket = useCallback(() => {
-    if (socketRef.current) {
-      socketRef.current.close();
-    }
-    setConnectionStatus("DISCONNECTED");
-  }, []);
-
-  return {
-    serverIP, setServerIP,
-    connectionStatus,
-    isAutoReconnecting, reconnectAttempt, maxReconnectAttempts,
-    handleReconnect, sendAdminCommand, disconnectSocket
-  };
+    socket.send(JSON.stringify(value === null ? { action } : { action, setup: value }));
+    addLog("Надіслано команду: {value}", 'system', "", null, {value: action});
+    return true;
+  }
+  return { providers, serverUrl: endpoint.url, serverIP, setServerIP, connectionStatus, handleReconnect, sendAdminCommand,
+    reconnectAttempt, maxReconnectAttempts, isAutoReconnecting: reconnectAttempt > 0 };
 }

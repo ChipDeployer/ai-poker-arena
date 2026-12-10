@@ -2,15 +2,18 @@ package main
 
 import (
 	"backend/evaluator"
-	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"flag"
 	"fmt"
-	"io"
+	"html"
+	"log"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +29,24 @@ import (
 // ================================================================
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if origin == os.Getenv("POKER_WEB_ORIGIN") || strings.EqualFold(u.Hostname(), host) {
+			return true
+		}
+		return strings.HasPrefix(u.Hostname(), "poker.") && strings.EqualFold("poker-api."+strings.TrimPrefix(u.Hostname(), "poker."), host)
+	},
 }
 
 // ================================================================
@@ -38,30 +58,45 @@ var upgrader = websocket.Upgrader{
 type Card = evaluator.Card
 
 type Player struct {
-	Name       string `json:"name"`
-	Model      string `json:"-"`
-	Stack      int    `json:"stack"`
-	CurrentBet int    `json:"current_bet"`
-	Cards      []Card `json:"cards"`
-	IsActive   bool   `json:"is_active"` // true = still in this hand (hasn't folded)
-	IsBusted   bool   `json:"is_busted"` // true = eliminated from tournament (0 chips)
-	TimeLeft   int    `json:"time_left"` // seconds remaining for current turn (max 8)
-	TotalInvested int `json:"-"`         // total chips invested in the current hand (for side pots)
+	Name          string `json:"name"`
+	Model         string `json:"-"`
+	Stack         int    `json:"stack"`
+	CurrentBet    int    `json:"current_bet"`
+	Cards         []Card `json:"cards"`
+	IsActive      bool   `json:"is_active"` // true = still in this hand (hasn't folded)
+	IsBusted      bool   `json:"is_busted"` // true = eliminated from tournament (0 chips)
+	TimeLeft      int    `json:"time_left"` // seconds remaining for current turn (max 8)
+	TotalInvested int    `json:"-"`         // total chips invested in the current hand (for side pots)
 }
 
 type GameState struct {
-	Stage             string `json:"stage"`
-	TotalPot          int    `json:"total_pot"`
-	CurrentBlinds     string `json:"current_blinds"`
-	BlindsTimer       int    `json:"blinds_timer"`    // hands until next blind increase (0–5)
-	HandsPlayed       int    `json:"hands_played"`
-	ActivePlayerIndex int    `json:"active_player_index"`
-	Players           []Player `json:"players"`
-	Board             []Card   `json:"board"`
-	Result            string   `json:"result"` // Hand result
-	LastThought       string   `json:"last_thought"`
-	LastAction        string   `json:"last_action"`
-	HandID            int64    `json:"-"`
+	Positions         *TablePositions  `json:"positions,omitempty"`
+	Stage             string           `json:"stage"`
+	TotalPot          int              `json:"total_pot"`
+	CurrentBlinds     string           `json:"current_blinds"`
+	BlindsTimer       int              `json:"blinds_timer"` // hands until next blind increase (1–8)
+	HandsPlayed       int              `json:"hands_played"`
+	ActivePlayerIndex int              `json:"active_player_index"`
+	Players           []Player         `json:"players"`
+	Board             []Card           `json:"board"`
+	Result            string           `json:"result"` // Hand result
+	LastThought       string           `json:"last_thought"`
+	LastAction        string           `json:"last_action"`
+	Decision          *DecisionEvent   `json:"decision,omitempty"`
+	Providers         []providerOption `json:"providers,omitempty"`
+	SetupError        string           `json:"setup_error,omitempty"`
+	provider          providerOption
+	ctx               context.Context
+	timeline          []tableMove
+	profiles          map[string]profile
+	HandID            int64 `json:"-"`
+}
+
+// TablePositions stays fixed for a hand even after bets are collected or players fold.
+type TablePositions struct {
+	Dealer     int `json:"dealer"`
+	SmallBlind int `json:"small_blind"`
+	BigBlind   int `json:"big_blind"`
 }
 
 // ================================================================
@@ -69,8 +104,10 @@ type GameState struct {
 // ================================================================
 
 type ORRequest struct {
-	Model    string      `json:"model"`
-	Messages []ORMessage `json:"messages"`
+	Model               string      `json:"model"`
+	MaxTokens           int         `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int         `json:"max_completion_tokens,omitempty"`
+	Messages            []ORMessage `json:"messages"`
 }
 
 type ORMessage struct {
@@ -87,15 +124,17 @@ type ORResponse struct {
 }
 
 // ================================================================
-//  Blind Schedule (increases exponentially every 5 hands)
+//  Tournament structure
 // ================================================================
 
+const startingStack = 5000
+const handsPerLevel = 8
+
+var smallBlinds = [...]int{50, 75, 100, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 5000, 8000, 12500}
+
 func getBlinds(level int) (int, int) {
-	// Починаємо зі 100/200 і подвоюємо кожні 5 роздач (level росте на 1 кожні 5 роздач)
-	// 100/200, 200/400, 400/800, 800/1600, 1600/3200, 3200/6400 і так до нескінченності
-	sb := 100 * (1 << level)
-	bb := sb * 2
-	return sb, bb
+	sb := smallBlinds[min(level, len(smallBlinds)-1)]
+	return sb, 2 * sb
 }
 
 // ================================================================
@@ -176,41 +215,11 @@ func initDB() {
 			fmt.Println("⚠️ Помилка створення таблиці:", err)
 		}
 	}
+	if err := migrateDecisions(db); err != nil {
+		panic(fmt.Errorf("decision schema: %w", err))
+	}
+
 }
-
-func getBotMemory(playerName string) string {
-	if db == nil {
-		return "No history available."
-	}
-	rows, err := db.Query(
-		"SELECT thoughts, action FROM actions WHERE player_name=? ORDER BY id DESC LIMIT 3",
-		playerName,
-	)
-	if err != nil {
-		return "Could not retrieve history."
-	}
-	defer rows.Close()
-
-	var memory []string
-	for rows.Next() {
-		var t, a string
-		if err := rows.Scan(&t, &a); err == nil {
-			memory = append(memory, fmt.Sprintf("Action: %s (Thought: %s)", a, t))
-		}
-	}
-	if len(memory) == 0 {
-		return "First hands of the tournament — no history yet."
-	}
-	return strings.Join(memory, " | ")
-}
-
-
-
-
-
-// ================================================================
-//  Card Utilities
-// ================================================================
 
 func NewDeck() []Card {
 	suits := []string{"♠", "♥", "♦", "♣"}
@@ -258,255 +267,8 @@ func formatCards(cards []Card) string {
 }
 
 // ================================================================
-//  OpenRouter API
+//  Hand descriptions
 // ================================================================
-
-func askOpenRouter(modelID, prompt string) string {
-	apiKey := os.Getenv("OPENROUTER_API_KEY")
-	if apiKey == "" {
-		// Simulation mode when no API key is set — more aggressive distribution
-		actions := []string{"CHECK", "CALL", "FOLD", "RAISE 100", "RAISE 200", "RAISE 400", "CALL"}
-		return fmt.Sprintf(
-			"[THOUGHTS] Simulated play — no API key configured. [/THOUGHTS] [ACTION] %s [/ACTION]",
-			actions[rand.Intn(len(actions))],
-		)
-	}
-
-	reqBody, _ := json.Marshal(ORRequest{
-		Model: modelID,
-		Messages: []ORMessage{
-			{
-				Role: "system",
-				Content: `You are a professional Texas Hold'em poker player in a tournament. Analyze mathematically and decide optimally.
-You MUST respond in this EXACT format — no other text outside these tags:
-[THOUGHTS] Your brief analysis in 2-4 sentences [/THOUGHTS]
-[ACTION] Exactly one of: FOLD, CHECK, CALL, or RAISE <number> [/ACTION]`,
-			},
-			{Role: "user", Content: prompt},
-		},
-	})
-
-	req, _ := http.NewRequest("POST", "https://openrouter.ai/api/v1/chat/completions", bytes.NewBuffer(reqBody))
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("HTTP-Referer", "http://poker-arena.local")
-	req.Header.Set("X-Title", "AI Poker Arena")
-
-	client := &http.Client{Timeout: 25 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "[THOUGHTS] Network error occurred. [/THOUGHTS] [ACTION] FOLD [/ACTION]"
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	var orResp ORResponse
-	if err := json.Unmarshal(body, &orResp); err != nil || len(orResp.Choices) == 0 {
-		fmt.Printf("⚠️ OpenRouter parse error for %s: %s\n", modelID, string(body))
-		return "[THOUGHTS] Failed to parse API response. [/THOUGHTS] [ACTION] FOLD [/ACTION]"
-	}
-
-	return orResp.Choices[0].Message.Content
-}
-
-// parseResponse extracts thoughts and action from the AI model's raw response.
-// Includes fallback parsing for models that don't use proper tags (e.g. Llama 3).
-func parseResponse(raw string) (thoughts, action string) {
-	thoughts = "Thinking silently..."
-	action = "FOLD"
-
-	regThoughts := regexp.MustCompile(`(?i)\[THOUGHTS\]([\s\S]*?)\[/THOUGHTS\]`)
-	regAction := regexp.MustCompile(`(?i)\[ACTION\]([\s\S]*?)\[/ACTION\]`)
-
-	if m := regThoughts.FindStringSubmatch(raw); len(m) > 1 {
-		thoughts = strings.TrimSpace(m[1])
-	} else {
-		// Fallback: if no [THOUGHTS] tag, use first 1-2 sentences of raw response as thoughts
-		// (Llama 3 often omits tags but gives reasoned responses)
-		sentences := regexp.MustCompile(`[.!?]\s+`).Split(raw, -1)
-		if len(sentences) > 0 && len(strings.TrimSpace(sentences[0])) > 20 {
-			thoughts = strings.TrimSpace(sentences[0])
-			if len(sentences) > 1 && len(strings.TrimSpace(sentences[1])) > 10 {
-				thoughts += ". " + strings.TrimSpace(sentences[1])
-			}
-			if len(thoughts) > 300 {
-				thoughts = thoughts[:297] + "..."
-			}
-		}
-	}
-
-	if m := regAction.FindStringSubmatch(raw); len(m) > 1 {
-		action = strings.ToUpper(strings.TrimSpace(m[1]))
-	} else {
-		// Fallback: detect action keywords from raw text
-		upper := strings.ToUpper(raw)
-		reRaise := regexp.MustCompile(`(?i)RAISE\s+(\d+)`)
-		if m := reRaise.FindStringSubmatch(raw); len(m) > 1 {
-			action = "RAISE " + m[1]
-		} else if strings.Contains(upper, "CALL") {
-			action = "CALL"
-		} else if strings.Contains(upper, "CHECK") {
-			action = "CHECK"
-		} else if strings.Contains(upper, "RAISE") {
-			action = "RAISE"
-		}
-		// Default remains FOLD
-	}
-
-	return thoughts, action
-}
-
-// ================================================================
-//  Prompt Builder
-// ================================================================
-
-func buildPrompt(state *GameState, playerIdx int, minCall int, dealerIdx int, ante int) string {
-	p := state.Players[playerIdx]
-
-	potOddsStr := "0.0%"
-	if minCall > 0 && state.TotalPot+minCall > 0 {
-		potOdds := float64(minCall) / float64(state.TotalPot+minCall) * 100
-		potOddsStr = fmt.Sprintf("%.1f%%", potOdds)
-	} else if minCall == 0 {
-		potOddsStr = "N/A (Checking is free)"
-	}
-
-	memory := getBotMemory(p.Name)
-
-	// Determine position. SB/BB are derived the same busted-aware way as the
-	// main game loop, including the heads-up case where the button is the SB.
-	position := "Unknown"
-	var sbIdx, bbIdx int
-	if countNonBustedPlayers(state.Players) == 2 {
-		sbIdx = dealerIdx
-		bbIdx = nextNonBustedPlayer(state.Players, dealerIdx)
-	} else {
-		sbIdx = nextNonBustedPlayer(state.Players, dealerIdx)
-		bbIdx = nextNonBustedPlayer(state.Players, sbIdx)
-	}
-	if playerIdx == dealerIdx {
-		position = "Button (Dealer) — best position, steal blinds aggressively"
-	} else if playerIdx == sbIdx {
-		position = "Small Blind — worst position post-flop"
-	} else if playerIdx == bbIdx {
-		position = "Big Blind — defend your blind, but don't get trapped"
-	} else {
-		// Find position relative to button
-		n := len(state.Players)
-		posBefore := (playerIdx - dealerIdx + n) % n
-		switch posBefore {
-		case 3:
-			position = "UTG (Under the Gun) — play tight, only premium hands"
-		case 4:
-			position = "Middle Position — widen range slightly"
-		default:
-			position = "Late Position / Cutoff — good stealing opportunity"
-		}
-	}
-
-	// Opponents summary
-	var opLines []string
-	for i, op := range state.Players {
-		if i == playerIdx {
-			continue
-		}
-		status := "active"
-		if op.IsBusted {
-			status = "ELIMINATED"
-		} else if !op.IsActive {
-			status = "folded"
-		} else if op.Stack == 0 {
-			status = "all-in"
-		}
-		opLines = append(opLines, fmt.Sprintf("  • %s: %d chips, bet %d (%s)",
-			op.Name, op.Stack, op.CurrentBet, status))
-	}
-
-	// Evaluate and describe current hand strength
-	handStrengthDesc := "Unknown"
-	var drawsDesc []string
-
-	if len(state.Board) == 0 {
-		// Pre-flop
-		if len(p.Cards) == 2 {
-			handStrengthDesc = describeHandPreflop(p.Cards[0], p.Cards[1])
-		} else {
-			handStrengthDesc = "Invalid cards"
-		}
-	} else {
-		// Post-flop (Flop, Turn, River)
-		rating := EvaluateBestHandRating(p.Cards, state.Board)
-		handStrengthDesc = describeHandRating(rating)
-		drawsDesc = getDrawDescriptions(p.Cards, state.Board)
-	}
-
-	drawsInfo := ""
-	if len(drawsDesc) > 0 {
-		drawsInfo = "\nDRAWS DETECTED:\n"
-		for _, d := range drawsDesc {
-			drawsInfo += fmt.Sprintf("- %s\n", d)
-		}
-	}
-
-	anteInfo := ""
-	if ante > 0 {
-		anteInfo = fmt.Sprintf("\nANTE: %d chips (contributed by each player)", ante)
-	}
-
-	return fmt.Sprintf(`TEXAS HOLD'EM TOURNAMENT SYSTEM INSTRUCTIONS
-
-RULES:
-1. If call amount = 0 → you MUST NOT FOLD. You can CHECK for free or BET/RAISE.
-   Folding when it costs 0 to stay in the hand is a major mistake. If you don't want to bet, choose CHECK.
-2. When facing a bet: evaluate pot odds before folding.
-   Call if your hand strength + implied odds justify it.
-3. RAISE <number> = your TOTAL bet this round (not the amount to add).
-   Do not raise to an amount larger than your stack.
-4. In late position, steal blinds with raises of 2.5-3x BB.
-5. As blinds increase, widen your range — stolen blinds are critical.
-6. Stack < call amount → CALL = ALL-IN.
-7. You MUST write your [THOUGHTS] analysis in Ukrainian (українською мовою).
-8. The [ACTION] tag and command MUST be in English (FOLD, CHECK, CALL, or RAISE <number>). Do not translate the action keywords.
-
-RESPOND EXACTLY:
-[THOUGHTS] 2-4 sentence analysis in Ukrainian (українською мовою) [/THOUGHTS]
-[ACTION] FOLD, CHECK, CALL, or RAISE <number> [/ACTION]
-
-==================================================
-GAME STATE & INFORMATION:
-
-OPPONENTS:
-%s
-
-YOUR RECENT HISTORY:
-%s
-
-CURRENT STAGE: %s
-BLINDS: %s%s
-
-YOUR STATUS:
-- Position: %s
-- Your stack: %d chips
-- Your hand: %s (%s)
-- Board: %s
-
-MATH FOR THIS TURN:
-- Your bet already in pot this street: %d
-- Amount needed to call: %d chips
-- Pot odds: %s
-- Total pot: %d chips
-%s`,
-		strings.Join(opLines, "\n"),
-		memory,
-		state.Stage,
-		state.CurrentBlinds, anteInfo,
-		position,
-		p.Stack,
-		formatCards(p.Cards), handStrengthDesc, formatCards(state.Board),
-		p.CurrentBet, minCall, potOddsStr, state.TotalPot,
-		drawsInfo,
-	)
-}
 
 func describeHandPreflop(c1, c2 Card) string {
 	ranks := []string{"", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "Jack", "Queen", "King", "Ace"}
@@ -673,7 +435,6 @@ func getDrawDescriptions(hole []Card, board []Card) []string {
 	return draws
 }
 
-
 func max(a, b int) int {
 	if a > b {
 		return a
@@ -685,210 +446,55 @@ func max(a, b int) int {
 //  Action Processing (server-side validation)
 // ================================================================
 
-// processAction validates the AI's chosen action and applies it to the game state.
-// Returns the action log string for DB storage.
-// minRaise is the minimum legal raise increment for this round (the size of the
-// last bet/raise, never below one big blind).
-func processAction(state *GameState, idx int, thoughts, actionText string, minCall int, minRaise int) string {
-	p := &state.Players[idx]
-	actionText = strings.ToUpper(strings.TrimSpace(actionText))
-
-	// Determine valid action based on server rules
-	var finalAction string
-
-	if minCall == 0 {
-		// Free action: only CHECK or RAISE are valid
-		if strings.HasPrefix(actionText, "RAISE") {
-			finalAction = "RAISE"
-		} else {
-			finalAction = "CHECK" // Force CHECK even if AI said FOLD
-		}
-	} else {
-		// Must pay to stay
-		if strings.HasPrefix(actionText, "FOLD") {
-			finalAction = "FOLD"
-		} else if strings.HasPrefix(actionText, "RAISE") {
-			finalAction = "RAISE"
-		} else {
-			finalAction = "CALL" // CHECK/CALL both treated as CALL when cost > 0
-		}
-	}
-
-	var actionLog string
-
-	switch finalAction {
-	case "CHECK":
-		actionLog = "CHECK"
-		state.LastThought = thoughts
-		state.LastAction = fmt.Sprintf("%s чекує ✋", p.Name)
-
-	case "CALL":
-		amount := minCall
-		if amount > p.Stack {
-			amount = p.Stack
-		}
-		p.Stack -= amount
-		p.CurrentBet += amount
-		p.TotalInvested += amount
-		state.TotalPot += amount
-		if p.Stack == 0 {
-			actionLog = fmt.Sprintf("ALL-IN CALL (%d)", amount)
-			state.LastAction = fmt.Sprintf("%s йде ALL-IN! 🔥 (%d фішок)", p.Name, amount)
-		} else {
-			actionLog = fmt.Sprintf("CALL %d", amount)
-			state.LastAction = fmt.Sprintf("%s колує %d 📞", p.Name, amount)
-		}
-		state.LastThought = thoughts
-
-	case "RAISE":
-		parts := strings.Fields(actionText)
-		
-		// The AI's amount is meant to be their TOTAL investment this round
-		raiseTo := state.TotalPot // Fallback heuristic if parse fails
-		if len(parts) > 1 {
-			if parsed, err := strconv.Atoi(parts[1]); err == nil && parsed > 0 {
-				raiseTo = parsed
-			}
-		}
-
-		// Minimum legal raise-to = current highest bet + the last raise increment.
-		// highestBet = p.CurrentBet + minCall, so this is independent of how much
-		// this particular player already has in the pot (previously minCall was
-		// reused as the increment, which gave a different floor per position).
-		minRaiseTo := (p.CurrentBet + minCall) + minRaise
-
-		if raiseTo < minRaiseTo {
-			raiseTo = minRaiseTo
-		}
-
-		// Additional amount player needs to put in
-		additionalAmount := raiseTo - p.CurrentBet
-
-		// Floor at the call amount FIRST (a raise must at least match the current bet),
-		// then cap at the stack LAST so a short stack can never go negative (it just goes all-in).
-		if additionalAmount < minCall {
-			additionalAmount = minCall
-		}
-		if additionalAmount > p.Stack {
-			additionalAmount = p.Stack
-		}
-
-		p.Stack -= additionalAmount
-		p.CurrentBet += additionalAmount
-		p.TotalInvested += additionalAmount
-		state.TotalPot += additionalAmount
-
-		if p.Stack == 0 {
-			actionLog = fmt.Sprintf("ALL-IN RAISE (%d)", additionalAmount)
-			state.LastAction = fmt.Sprintf("%s ALL-IN RAISE! 🔥🔥 (%d фішок)", p.Name, additionalAmount)
-		} else {
-			actionLog = fmt.Sprintf("RAISE TO %d", p.CurrentBet)
-			state.LastAction = fmt.Sprintf("%s рейзить до %d 🚀", p.Name, p.CurrentBet)
-		}
-		state.LastThought = thoughts
-
-	case "FOLD":
-		p.IsActive = false
-		actionLog = "FOLD"
-		state.LastThought = thoughts
-		state.LastAction = fmt.Sprintf("%s скидає 💨", p.Name)
-	}
-
-	return actionLog
-}
-
-// ================================================================
-//  Player Turn with Dynamic Timer
-// ================================================================
-
 const maxTurnTime = 20 // seconds — matches frontend's dashOffset calculation (timeLeft / 20)
 
-func simulatePlayerTurn(ws *websocket.Conn, state *GameState, idx int, highestBet int, dealerIdx int, ante int, minRaise int, paused *atomic.Bool) {
+func simulatePlayerTurn(ws *websocket.Conn, state *GameState, idx int, limits turnLimits, ante int, paused *atomic.Bool) error {
+	if err := waitWhilePaused(state.ctx, paused); err != nil {
+		return err
+	}
 	p := &state.Players[idx]
-
-	// Safety: should not be called for inactive/busted/stack=0 players
-	// (runBettingRound filters these out)
-	if !p.IsActive || p.IsBusted || p.Stack <= 0 {
-		return
-	}
-
-	// Block here while an admin has paused the tournament, so the game halts
-	// cleanly between player turns and resumes exactly where it left off.
-	waitWhilePaused(paused)
-
-	minCall := highestBet - p.CurrentBet
-	if minCall < 0 {
-		minCall = 0
-	}
-
-	// Activate this player's turn
 	state.ActivePlayerIndex = idx
 	p.TimeLeft = maxTurnTime
 	_ = broadcastState(ws, state)
-
-	// Build the prompt for the AI
-	prompt := buildPrompt(state, idx, minCall, dealerIdx, ante)
-
-	// Launch API call in a background goroutine
-	type apiResult struct {
-		thoughts string
-		action   string
-	}
-	resultCh := make(chan apiResult, 1)
-
-	go func() {
-		raw := askOpenRouter(p.Model, prompt)
-		thoughts, action := parseResponse(raw)
-		resultCh <- apiResult{thoughts, action}
-	}()
-
-	// Dynamic timer: tick every second, transition immediately when API responds
-	ticker := time.NewTicker(1 * time.Second)
+	facts := factsForTurn(state, idx)
+	prompt := buildPrompt(state, idx, limits, ante, facts)
+	ctx, cancel := context.WithTimeout(state.ctx, maxTurnTime*time.Second)
+	defer cancel()
+	ch := make(chan reply, 1)
+	go func(model string) { ch <- state.provider.askModel(ctx, model, prompt, limits) }(p.Model)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-
-	var result apiResult
-	gotResult := false
-
-	for !gotResult {
+	var answer reply
+waiting:
+	for {
 		select {
-		case result = <-resultCh:
-			// API responded — proceed immediately, no waiting
-			gotResult = true
+		case answer = <-ch:
+			break waiting
+		case <-ctx.Done():
+			answer = fallback(limits, "timeout")
+			break waiting
 		case <-ticker.C:
-			// One second passed — decrement timer and broadcast
-			p.TimeLeft--
-	_ =  broadcastState(ws, state)
-			if p.TimeLeft <= 0 {
-				// Timeout: auto-action to keep the game moving
-				if minCall == 0 {
-					result = apiResult{"⏰ Час вийшов — автоматичний чек.", "CHECK"}
-				} else {
-					result = apiResult{"⏰ Час вийшов — автоматичний фолд.", "FOLD"}
-				}
-				gotResult = true
+			if p.TimeLeft > 1 {
+				p.TimeLeft--
 			}
+			_ = broadcastState(ws, state)
 		}
 	}
-
-	// Validate and apply the action
-	actionLog := processAction(state, idx, result.thoughts, result.action, minCall, minRaise)
-
-	// Extract amount: for FOLD, use TotalInvested; for other actions, use CurrentBet
-	actionAmt := p.CurrentBet
-	if strings.HasPrefix(actionLog, "FOLD") {
-		actionAmt = p.TotalInvested
+	if state.ctx.Err() != nil {
+		return state.ctx.Err()
 	}
-
-	recordAction(state.HandID, p.Name, p.Model, state.Stage, formatCards(p.Cards), actionLog, actionAmt, result.thoughts)
-
-	fmt.Printf("💡 %s: %s → %s\n", p.Name, result.thoughts, actionLog)
-
-	// Broadcast the result immediately
+	if answer.Failure != "" {
+		return fmt.Errorf("%s", answer.Failure)
+	}
+	if answer.Source == "timeout" {answer.Reason = state.provider.language.text(answer.Reason, "The decision timer expired.")}
+	if answer.Source == "error" {answer.Reason = state.provider.language.text(answer.Reason, "The server played a fallback action after an invalid response.")}
+	move := applyDecision(state, idx, limits, answer, facts)
+	recordAction(state.HandID, *p, move, *state.Decision)
 	p.TimeLeft = 0
+	state.ActivePlayerIndex = -1
 	_ = broadcastState(ws, state)
-
-	// Brief visual pause so viewers can read the action
 	time.Sleep(600 * time.Millisecond)
+	return nil
 }
 
 // ================================================================
@@ -900,13 +506,13 @@ func simulatePlayerTurn(ws *websocket.Conn, state *GameState, idx int, highestBe
 // in that case community cards need not be dealt.
 //
 // Algorithm:
-// - Each active, non-busted, non-all-in player must act.
-// - If someone raises, ALL other eligible players must act again.
-// - All-in players (Stack=0) are skipped; their status is recorded in DB.
-// - When no one with chips needs to act, the round ends normally.
-// - The caller should ALWAYS deal community cards if countHandActivePlayers > 1,
-//   even when nobody can bet further (all-in showdown).
-func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, dealerIdx int, ante int, bbAmount int, paused *atomic.Bool) bool {
+//   - Each active, non-busted, non-all-in player must act.
+//   - If someone raises, ALL other eligible players must act again.
+//   - All-in players have no further decisions on later streets.
+//   - When no one with chips needs to act, the round ends normally.
+//   - The caller should ALWAYS deal community cards if countHandActivePlayers > 1,
+//     even when nobody can bet further (all-in showdown).
+func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, ante int, bbAmount int, paused *atomic.Bool) (bool, error) {
 	n := len(state.Players)
 
 	// Current highest bet on the table
@@ -923,17 +529,30 @@ func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, dealerI
 	lastRaiseSize := bbAmount
 
 	// Track which players still need to act this round
+	lastFaced := make([]int, n)
 	needsToAct := make([]bool, n)
 	for i, p := range state.Players {
+		lastFaced[i] = -1
 		if !p.IsBusted && p.IsActive && p.Stack > 0 {
 			needsToAct[i] = true
 		}
 	}
 
-	idx := startIdx
-	safety := n * 10 // Prevent infinite loops in edge cases
+	if state.Stage == "Pre-flop" {
+		withChips := 0
+		for _, eligible := range needsToAct {
+			if eligible {
+				withChips++
+			}
+		}
+		if withChips >= 2 {
+			highestBet = max(highestBet, bbAmount)
+		}
+	}
 
-	for iter := 0; iter < safety; iter++ {
+	idx := startIdx
+
+	for {
 		// Check if anyone still needs to act
 		anyPending := false
 		for i := 0; i < n; i++ {
@@ -949,7 +568,21 @@ func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, dealerI
 		p := &state.Players[idx]
 
 		if !p.IsBusted && p.IsActive && p.Stack > 0 && needsToAct[idx] {
-			simulatePlayerTurn(ws, state, idx, highestBet, dealerIdx, ante, lastRaiseSize, paused)
+			canContest := false
+			for j, other := range state.Players {
+				if j != idx && other.IsActive && other.Stack > 0 {
+					canContest = true
+					break
+				}
+			}
+			if canContest || p.CurrentBet < highestBet {
+				reopened := lastFaced[idx] < 0 || highestBet-lastFaced[idx] >= lastRaiseSize
+				limits := legalLimits(*p, highestBet, lastRaiseSize, canContest && reopened)
+				if err := simulatePlayerTurn(ws, state, idx, limits, ante, paused); err != nil {
+					return false, err
+				}
+			}
+			lastFaced[idx] = max(highestBet, p.CurrentBet)
 			needsToAct[idx] = false
 
 			// Did this player raise? If so, everyone else must respond
@@ -967,13 +600,8 @@ func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, dealerI
 
 			// Only early-end when literally everyone else folded
 			if countHandActivePlayers(state.Players) <= 1 {
-				return true
+				return true, nil
 			}
-		} else if !p.IsBusted && p.IsActive && needsToAct[idx] {
-			// All-in player (Stack=0) — record their status and skip
-			actionLog := fmt.Sprintf("ALL-IN (auto, invested %d)", p.TotalInvested)
-			recordAction(state.HandID, p.Name, p.Model, state.Stage, formatCards(p.Cards), actionLog, p.TotalInvested, "Автоматичний all-in — стек вичерпано.")
-			needsToAct[idx] = false
 		} else {
 			// Player can't act — skip them
 			needsToAct[idx] = false
@@ -982,7 +610,7 @@ func runBettingRound(ws *websocket.Conn, state *GameState, startIdx int, dealerI
 		idx = (idx + 1) % n
 	}
 
-	return false // Board should be dealt; 2+ players may be all-in
+	return false, nil // Board should be dealt; 2+ players may be all-in
 }
 
 // ================================================================
@@ -1084,10 +712,15 @@ func postBlind(p *Player, amount int) {
 // waitWhilePaused blocks for as long as the admin has paused the tournament.
 // It polls a shared atomic flag so the game loop can be halted and resumed
 // from the WebSocket reader goroutine without races.
-func waitWhilePaused(paused *atomic.Bool) {
+func waitWhilePaused(ctx context.Context, paused *atomic.Bool) error {
 	for paused != nil && paused.Load() {
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
+	return ctx.Err()
 }
 
 // broadcastState sends the current game state to the WebSocket viewer.
@@ -1109,26 +742,7 @@ func broadcastState(ws *websocket.Conn, state *GameState) error {
 //  Main Game Loop
 // ================================================================
 
-func runGame(ws *websocket.Conn, paused *atomic.Bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Println("⚠️ Гра зупинена через неочікувану помилку:", r)
-			if rStr, ok := r.(string); ok && rStr == "client disconnected" {
-				panic(r) // Propagate to handleConnections
-			}
-		}
-	}()
-
-	rand.Seed(time.Now().UnixNano())
-
-	players := []Player{
-		{Name: "DeepSeek Flash", Model: "deepseek/deepseek-chat", Stack: 1500},
-		{Name: "Gemini Lite", Model: "google/gemini-2.5-flash-lite", Stack: 1500},
-		{Name: "GPT-4o Mini", Model: "openai/gpt-4o-mini-2024-07-18", Stack: 1500},
-		{Name: "Qwen 2.5 72B", Model: "qwen/qwen-2.5-72b-instruct", Stack: 1500},
-		{Name: "Llama 3 8B", Model: "meta-llama/llama-3-8b-instruct", Stack: 1500},
-	}
-
+func runGame(ctx context.Context, ws *websocket.Conn, paused *atomic.Bool, provider providerOption, players []Player) error {
 	handsPlayed := 0
 	dealerIdx := 0
 
@@ -1136,18 +750,20 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 
 	for countNonBustedPlayers(players) > 1 {
 		// Honour an admin pause before dealing a new hand.
-		waitWhilePaused(paused)
+		if err := waitWhilePaused(ctx, paused); err != nil {
+			return err
+		}
 
 		handsPlayed++
 
 		// 🔹 Blind level 🔹
-		blindLevel := (handsPlayed - 1) / 5
+		blindLevel := (handsPlayed - 1) / handsPerLevel
 		sbAmount, bbAmount := getBlinds(blindLevel)
-		handsUntilIncrease := 5 - ((handsPlayed - 1) % 5)
+		handsUntilIncrease := handsPerLevel - ((handsPlayed - 1) % handsPerLevel)
 
-		// 🔹 Ante (starts after 10 hands to force action) 🔹
+		// 🔹 Ante from the third level 🔹
 		ante := 0
-		if handsPlayed > 10 {
+		if blindLevel >= 2 {
 			ante = sbAmount / 4
 			if ante < 10 {
 				ante = 10
@@ -1228,7 +844,9 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 
 		// 🔹 Initialize game state 🔹
 		state := GameState{
+			provider: provider, ctx: ctx,
 			Stage:             "Pre-flop",
+			Positions:         &TablePositions{Dealer: dealerIdx, SmallBlind: sbIdx, BigBlind: bbIdx},
 			TotalPot:          totalPot,
 			CurrentBlinds:     fmt.Sprintf("%d/%d", sbAmount, bbAmount),
 			BlindsTimer:       handsUntilIncrease,
@@ -1240,15 +858,27 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 			HandID:            handID,
 		}
 
+		state.profiles = loadProfiles(&state, tournamentID)
+		for _, post := range []struct {
+			seat  int
+			label string
+		}{{sbIdx, "SB"}, {bbIdx, "BB"}} {
+			p := players[post.seat]
+			state.timeline = append(state.timeline, tableMove{Street: state.Stage, Player: p.Name, Text: fmt.Sprintf("POST %s %d", post.label, p.CurrentBet)})
+		}
+
 		fmt.Printf("\n🃏 === РОЗДАЧА #%d === Блайнди: %d/%d | Гравців: %d ===\n",
 			handsPlayed, sbAmount, bbAmount, countNonBustedPlayers(players))
 
-	_ = 		broadcastState(ws, &state)
+		_ = broadcastState(ws, &state)
 		time.Sleep(1 * time.Second)
 
 		// ── Pre-flop betting (starts from UTG = after BB) ──
 		utgIdx := nextNonBustedPlayer(players, bbIdx)
-		earlyEnd := runBettingRound(ws, &state, utgIdx, dealerIdx, ante, bbAmount, paused)
+		earlyEnd, err := runBettingRound(ws, &state, utgIdx, ante, bbAmount, paused)
+		if err != nil {
+			return err
+		}
 		clearStreetBets(&state)
 
 		// ── Flop ──
@@ -1258,11 +888,14 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 			state.Board = append(state.Board, deck[cardPtr], deck[cardPtr+1], deck[cardPtr+2])
 			cardPtr += 3
 			fmt.Printf("\n--- ФЛОП: %s ---\n", formatCards(state.Board))
-	_ = 			broadcastState(ws, &state)
+			_ = broadcastState(ws, &state)
 			time.Sleep(800 * time.Millisecond)
 
 			firstAct := nextActivePlayer(state.Players, dealerIdx)
-			earlyEnd = runBettingRound(ws, &state, firstAct, dealerIdx, ante, bbAmount, paused)
+			earlyEnd, err = runBettingRound(ws, &state, firstAct, ante, bbAmount, paused)
+			if err != nil {
+				return err
+			}
 			clearStreetBets(&state)
 		}
 
@@ -1273,11 +906,14 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 			state.Board = append(state.Board, deck[cardPtr])
 			cardPtr++
 			fmt.Printf("\n--- ТЕРН: %s ---\n", formatCards(state.Board))
-	_ = 			broadcastState(ws, &state)
+			_ = broadcastState(ws, &state)
 			time.Sleep(800 * time.Millisecond)
 
 			firstAct := nextActivePlayer(state.Players, dealerIdx)
-			earlyEnd = runBettingRound(ws, &state, firstAct, dealerIdx, ante, bbAmount, paused)
+			earlyEnd, err = runBettingRound(ws, &state, firstAct, ante, bbAmount, paused)
+			if err != nil {
+				return err
+			}
 			clearStreetBets(&state)
 		}
 
@@ -1288,11 +924,14 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 			state.Board = append(state.Board, deck[cardPtr])
 			cardPtr++
 			fmt.Printf("\n--- РІВЕР: %s ---\n", formatCards(state.Board))
-	_ = 			broadcastState(ws, &state)
+			_ = broadcastState(ws, &state)
 			time.Sleep(800 * time.Millisecond)
 
 			firstAct := nextActivePlayer(state.Players, dealerIdx)
-			earlyEnd = runBettingRound(ws, &state, firstAct, dealerIdx, ante, bbAmount, paused)
+			earlyEnd, err = runBettingRound(ws, &state, firstAct, ante, bbAmount, paused)
+			if err != nil {
+				return err
+			}
 			clearStreetBets(&state)
 		}
 
@@ -1376,12 +1015,12 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 				// Check if this is a side pot (other players are still active but had no stake)
 				isSidePot := countHandActivePlayers(state.Players) > 1
 				if isSidePot {
-					msg := fmt.Sprintf("%s забирає побічний банк %d (суперники all-in на меншу суму)",
+					msg := fmt.Sprintf(provider.language.text("%s забирає побічний банк %d (суперники all-in на меншу суму)", "%s wins the side pot of %d (opponents were all-in for less)"),
 						state.Players[wIdx].Name, pot.Amount)
 					results = append(results, msg)
 					fmt.Println("💰", msg)
 				} else {
-					msg := fmt.Sprintf("%s виграє %d (всі скинули)", state.Players[wIdx].Name, pot.Amount)
+					msg := fmt.Sprintf(provider.language.text("%s виграє %d (всі скинули)", "%s wins %d (everyone else folded)"), state.Players[wIdx].Name, pot.Amount)
 					results = append(results, msg)
 					fmt.Println("🎉", msg)
 				}
@@ -1390,7 +1029,7 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 				if ultimateWinnerIdx == -1 {
 					ultimateWinnerIdx = wIdx
 				}
-				winnerCombo = "автоматично"
+				winnerCombo = provider.language.text("автоматично", "uncontested")
 			} else {
 				var bestRating evaluator.HandRating
 				var winners []int
@@ -1424,7 +1063,7 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 					// Safety: if no winner could be determined (e.g., <5 cards),
 					// just split the pot among all eligible players
 					winners = pot.Eligible
-					winnerCombo = "не визначено"
+					winnerCombo = provider.language.text("не визначено", "undetermined")
 				}
 				split := pot.Amount / len(winners)
 				remainder := pot.Amount % len(winners)
@@ -1441,12 +1080,12 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 						ultimateWinnerIdx = wIdx
 					}
 				}
-				
+
 				msg := ""
 				if len(winners) > 1 {
-					msg = fmt.Sprintf("Нічия! %s ділять %d фішок (%s)", strings.Join(winNames, ", "), pot.Amount, winnerCombo)
+					msg = fmt.Sprintf(provider.language.text("Нічия! %s ділять %d фішок (%s)", "Tie! %s split %d chips (%s)"), strings.Join(winNames, ", "), pot.Amount, winnerCombo)
 				} else {
-					msg = fmt.Sprintf("%s виграє %d фішок (%s)", winNames[0], pot.Amount, winnerCombo)
+					msg = fmt.Sprintf(provider.language.text("%s виграє %d фішок (%s)", "%s wins %d chips (%s)"), winNames[0], pot.Amount, winnerCombo)
 				}
 				results = append(results, msg)
 				fmt.Println("🎉", msg)
@@ -1455,24 +1094,24 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 
 		state.Result = strings.Join(results, " | ")
 		if state.Result == "" {
-			state.Result = "Нічия або не визначено."
+			state.Result = provider.language.text("Нічия або не визначено.", "Tied or undetermined.")
 		}
 
 		wm := "Draw"
 		if ultimateWinnerIdx != -1 {
 			wm = state.Players[ultimateWinnerIdx].Model
 		}
-		
-		updateHandResult(state.HandID, formatCards(state.Board), state.TotalPot, wm)
+
+		finishHand(&state, wm)
 		updateModelHandStats(players, winnings)
 
 		// Sync modified player data back for next hand
 		players = state.Players
 
-		state.LastThought = "Роздача завершена."
-		state.LastAction = "=== НОВА РОЗДАЧА ==="
+		state.LastThought = provider.language.text("Роздача завершена.", "Hand complete.")
+		state.LastAction = provider.language.text("=== НОВА РОЗДАЧА ===", "=== NEW HAND ===")
 
-	_ = 		broadcastState(ws, &state)
+		_ = broadcastState(ws, &state)
 		time.Sleep(4 * time.Second) // Pause between hands
 	}
 
@@ -1488,15 +1127,16 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 
 	finalState := GameState{
 		Stage:             "Tournament Over",
-		Result:            fmt.Sprintf("🏆 Турнір завершено! Переможець: %s! 🏆", champion),
+		Result:            fmt.Sprintf(provider.language.text("🏆 Турнір завершено! Переможець: %s! 🏆", "🏆 Tournament complete! Winner: %s! 🏆"), champion),
 		Players:           players,
 		ActivePlayerIndex: -1,
 	}
-	_ = 	broadcastState(ws, &finalState)
+	_ = broadcastState(ws, &finalState)
 	fmt.Printf("\n🏆 🎉 Переможець турніру: %s (%d фішок)\n", champion, maxStack)
 
 	endTournament(tournamentID, champion)
 	updateModelGamesStats(players, champion)
+	return nil
 }
 
 // ================================================================
@@ -1504,7 +1144,9 @@ func runGame(ws *websocket.Conn, paused *atomic.Bool) {
 // ================================================================
 
 type AdminMessage struct {
-	Action string `json:"action"`
+	Language string `json:"language"`
+	Action string          `json:"action"`
+	Setup  tournamentSetup `json:"setup"`
 }
 
 func handleConnections(w http.ResponseWriter, r *http.Request) {
@@ -1527,57 +1169,62 @@ func handleConnections(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	startGameCh := make(chan bool)
-	var paused atomic.Bool // toggled by the admin "pause"/"resume" commands
-
-	// Фонове читання повідомлень від клієнта
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	ws.SetReadLimit(16 << 10)
+	startGameCh := make(chan tournamentSetup, 1)
+	var running, paused atomic.Bool
+	var language tableLanguage
 	go func() {
+		defer cancel()
+		defer ws.Close()
 		for {
 			var msg AdminMessage
 			if err := ws.ReadJSON(&msg); err != nil {
-				fmt.Printf("Reader error: %v\n", err)
-				ws.Close()
-				break
+				return
 			}
 			switch msg.Action {
 			case "start_tournament":
-				// Сповіщаємо основний потік
-				select {
-				case startGameCh <- true:
-				default:
+				if running.CompareAndSwap(false, true) {
+					language.set(msg.Setup.Language)
+					startGameCh <- msg.Setup
 				}
+			case "set_language":
+				language.set(msg.Language)
 			case "pause":
 				paused.Store(true)
-				fmt.Println("⏸️ Турнір на паузі (адмін).")
 			case "resume":
 				paused.Store(false)
-				fmt.Println("▶️ Турнір відновлено (адмін).")
 			}
 		}
 	}()
 
+	options := providerOptions()
+	lobby := GameState{Stage: "Waiting", CurrentBlinds: "50/100", BlindsTimer: handsPerLevel, ActivePlayerIndex: -1, Providers: options}
+	for _, name := range routerNames {
+		lobby.Players = append(lobby.Players, Player{Name: name, Stack: startingStack})
+	}
+	_ = broadcastState(ws, &lobby)
 	for {
-		// Відправляємо стан очікування
-		initialState := GameState{
-			Stage:             "Waiting",
-			Result:            "Натисніть 'Новий Турнір', щоб почати гру",
-			Players: []Player{
-				{Name: "DeepSeek Flash", Stack: 1500, Cards: []Card{{Suit: "♥", Rank: 0}, {Suit: "♥", Rank: 0}}},
-				{Name: "Gemini Lite", Stack: 1500, Cards: []Card{{Suit: "♥", Rank: 0}, {Suit: "♥", Rank: 0}}},
-				{Name: "GPT-4o Mini", Stack: 1500, Cards: []Card{{Suit: "♥", Rank: 0}, {Suit: "♥", Rank: 0}}},
-				{Name: "Qwen 2.5 72B", Stack: 1500, Cards: []Card{{Suit: "♥", Rank: 0}, {Suit: "♥", Rank: 0}}},
-				{Name: "Llama 3 8B", Stack: 1500, Cards: []Card{{Suit: "♥", Rank: 0}, {Suit: "♥", Rank: 0}}},
-			},
-			ActivePlayerIndex: -1,
+		select {
+		case <-ctx.Done():
+			return
+		case setup := <-startGameCh:
+			provider, players, err := setup.resolve(options)
+			provider.language = &language
+			paused.Store(false)
+			if err == nil {
+				err = runGame(ctx, ws, &paused, provider, players)
+			}
+			running.Store(false)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				lobby.SetupError = err.Error()
+				_ = broadcastState(ws, &lobby)
+			}
 		}
-	_ = 		broadcastState(ws, &initialState)
-
-		// Чекаємо команди на старт
-		<-startGameCh
-		paused.Store(false) // a freshly started tournament always begins un-paused
-
-		// Запускаємо турнір
-		runGame(ws, &paused)
 	}
 }
 
@@ -1603,7 +1250,9 @@ func loadEnv() {
 				key := strings.TrimSpace(parts[0])
 				val := strings.TrimSpace(parts[1])
 				val = strings.Trim(val, `"'`)
-				os.Setenv(key, val)
+				if _, set := os.LookupEnv(key); !set {
+					os.Setenv(key, val)
+				}
 			}
 		}
 		fmt.Printf("✅ Завантажено змінні оточення з %s\n", p)
@@ -1624,7 +1273,7 @@ func handleMetrics(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	
+
 	fmt.Fprintln(w, "# HELP poker_model_games_played Total games played by model")
 	fmt.Fprintln(w, "# TYPE poker_model_games_played counter")
 	fmt.Fprintln(w, "# HELP poker_model_games_won Total games won by model")
@@ -1735,7 +1384,7 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 			<td><span class="badge %s">%s</span></td>
 			<td>%d</td>
 			<td class="thoughts">%s</td>
-		</tr>`, handNum, name, model, hole, stage, board, actionClass, action, amount, thoughts)
+		</tr>`, handNum, html.EscapeString(name), html.EscapeString(model), html.EscapeString(hole), html.EscapeString(stage), html.EscapeString(board), actionClass, html.EscapeString(action), amount, html.EscapeString(thoughts))
 		}
 	}
 
@@ -1746,11 +1395,20 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	compare := flag.String("compare-memory", "", "compare two public histories using the given OpenRouter model")
+	flag.Parse()
 	loadEnv()
+	if *compare != "" {
+		if err := compareMemory(*compare); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	initDB()
 	http.HandleFunc("/ws", handleConnections)
 	http.HandleFunc("/metrics", handleMetrics)
 	http.HandleFunc("/history", handleHistory)
-	fmt.Println("🚀 Покерний турнірний сервер запущено на порту :8080...")
-	_ = http.ListenAndServe(":8080", nil)
+	addr := getEnv("POKER_LISTEN_ADDR", ":8080")
+	log.Printf("Poker Arena listening on %s", addr)
+	log.Fatal(http.ListenAndServe(addr, nil))
 }
