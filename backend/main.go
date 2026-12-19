@@ -151,8 +151,11 @@ func getEnv(key, fallback string) string {
 }
 
 func initDB() {
+	initDBAt(getEnv("DB_PATH", "poker.db"))
+}
+
+func initDBAt(dbPath string) {
 	var err error
-	dbPath := getEnv("DB_PATH", "poker.db")
 	db, err = sql.Open("sqlite", dbPath)
 	if err != nil {
 		fmt.Println("⚠️ Не вдалося відкрити SQLite базу даних:", err)
@@ -1394,7 +1397,9 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 </html>`)
 }
 
-func main() {
+var applicationLauncher = runNormalApplication
+
+func runNormalApplication() {
 	compare := flag.String("compare-memory", "", "compare two public histories using the given OpenRouter model")
 	flag.Parse()
 	loadEnv()
@@ -1412,3 +1417,5 @@ func main() {
 	log.Printf("Poker Arena listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
 }
+
+func main() { applicationLauncher() }

@@ -13,6 +13,21 @@ Built and deployed on a dedicated **Ubuntu Server home lab** to practice end-to-
 
 ---
 
+## Windows 10/11 (x64)
+
+**[Download AI Poker Arena for Windows](https://github.com/ChipDeployer/ai-poker-arena/releases/latest/download/AI-Poker-Arena-windows-x64.exe)** · [Release notes and SHA-256](https://github.com/ChipDeployer/ai-poker-arena/releases/latest)
+
+Double-click `AI-Poker-Arena-windows-x64.exe`. The table opens in your default browser. No installer, Docker, WSL, Node.js or Go is required. Select **Запустити демо** (**Start demo**) to watch a scripted hand without an API key. For real model decisions, use your own provider key as described below. Provider charges may apply.
+
+Keep the console open while playing. If the browser doesn't open, copy the local URL from the console. Close the console to stop the server. It listens only on `127.0.0.1` and stores game data in `%LOCALAPPDATA%\AIPokerArena\poker.db`. The executable is unsigned.
+
+<details>
+<summary>Build the Windows executable from source</summary>
+
+With Go 1.25+ and Node.js 22.12+ (including npm) on Windows, run `build-windows.cmd` at the repository root. This rebuilds the generated `backend/webdist` directory and embeds the frontend in the Go executable. The Docker setup below is a separate deployment option.
+
+</details>
+
 ## Start a live table
 
 Open **Налаштувати турнір** (**Set up tournament**) and choose **Українська** or **English**. The browser remembers your selection. Changing it in Settings or the broadcast view updates the interface immediately. The next model request asks for a public explanation in the selected language.
